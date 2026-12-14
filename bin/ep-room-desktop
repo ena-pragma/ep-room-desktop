@@ -111,7 +111,37 @@ function macInstalled() {
   }
   return { app: path.join(os.homedir(), 'Applications', APP_NAME), version: '' };
 }
-const macRunning = app => spawnSync('pgrep', ['-f', `${app}/Contents/MacOS/`], { stdio: 'ignore' }).status === 0;
+// Busy (KAN-1957). pgrep -f sees only the path a process was launched with: a copy started from _rollback (LaunchServices
+// keeps every copy registered under the same bundle id, so the Dock or a link can open one) and a bundle moved after launch
+// were both missed, and the watcher swapped under a running app. A bundle is busy while any process runs from any
+// EP Room Desktop copy (matched by its executable, so a renamed copy like "EP Room Desktop 2.app" and the helpers count),
+// or while any process has a file open inside it (lsof follows moves). When pgrep or lsof cannot answer: busy.
+const ANY_COPY = '/Contents/MacOS/EP Room Desktop';
+const LSOF_ARGS = ['-n', '-P', '-Fn'];
+const realDir = dir => { try { return fs.realpathSync(dir); } catch { return ''; } };
+/** lsof -Fn text -> the dirs (real paths) that some process has a file open inside. */
+function heldDirs(lsofText, dirs) {
+  const held = new Set();
+  for (const line of String(lsofText).split('\n')) {
+    if (line[0] !== 'n') continue;
+    for (const d of dirs) if (line.startsWith(`n${d}/`)) held.add(d);
+  }
+  return held;
+}
+/** Which of these bundles a process has a file open inside; every existing one when lsof cannot be read. */
+function macHeld(dirs, run = spawnSync) {
+  const reals = dirs.map(d => [d, realDir(d)]).filter(([, r]) => r);
+  if (!reals.length) return new Set();
+  const r = run('lsof', LSOF_ARGS, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'] });
+  // lsof exits 1 with full output when some files cannot be read; anything else (killed, timed out, 2+, silent): held.
+  if (r.error || r.signal || (r.status !== 0 && r.status !== 1) || !r.stdout) return new Set(reals.map(([d]) => d));
+  const held = heldDirs(r.stdout, reals.map(([, real]) => real));
+  return new Set(reals.filter(([, real]) => held.has(real)).map(([d]) => d));
+}
+/** pgrep answers 1 only when nothing matched; a match, an error or no pgrep at all counts as running. */
+const pgrepAny = (pattern, run = spawnSync) => run('pgrep', ['-f', pattern], { stdio: 'ignore', timeout: 30000 }).status !== 1;
+// The slow lsof first, pgrep last: an app opened while lsof runs is still seen just before the move.
+const macBusy = (app, run = spawnSync) => macHeld([app], run).has(app) || pgrepAny(ANY_COPY, run);
 const stamp = () => { const d = new Date(), p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`; };
 
 // The watcher a running app gets (from install-when-quit.sh): wait until the app is not running, then swap, keep the old
@@ -119,12 +149,22 @@ const stamp = () => { const d = new Date(), p = n => String(n).padStart(2, '0');
 const WATCHER = `#!/bin/bash
 # One watcher at a time (the CLI stops an earlier one before it starts this), and a lock around the swap besides.
 NEW="$1"; APP="$2"; LOG="$3"; LOCK="$4"; ROLLBACK="$(dirname "$APP")/_rollback"
+cd / || exit 1   # its own working folder must never be inside the bundle it waits for (lsof would see it)
+POLL="\${EP_ROOM_WATCH_SECONDS:-5}"; SETTLE="\${EP_ROOM_WATCH_SETTLE:-2}"
 say() { echo "$(date "+%Y-%m-%d %I:%M:%S %p") $*" >> "$LOG"; }
-running() { pgrep -f "$APP/Contents/MacOS/" >/dev/null; }
+# Busy (KAN-1957, see macBusy): any process started from any EP Room Desktop copy (pgrep sees only launch paths), or any
+# process with a file open inside the bundle (lsof follows moves). In the poll loop lsof runs only when pgrep finds none;
+# lsof silent, killed or exiting 2+: busy.
+held() { local real out; real="$(cd "$1" 2>/dev/null && pwd -P)" || return 1; out="$(lsof -n -P -Fn 2>/dev/null)"; [ $? -le 1 ] && [ -n "$out" ] || return 0; printf '%s\\n' "$out" | awk -v p="n$real/" 'index($0, p) == 1 { f = 1; exit } END { exit !f }'; }
+# EP_ROOM_WATCH_SCOPE (tests only) limits "any copy" to copies under one folder, so parallel runs never see each other.
+# pgrep exits 1 only when nothing matched; anything else (a match, an error) counts as running.
+anycopy() { pgrep -f "\${EP_ROOM_WATCH_SCOPE:-}.*/Contents/MacOS/EP Room Desktop" >/dev/null; [ $? -ne 1 ]; }
+running() { anycopy || held "$APP"; }
 end=$(( $(date +%s) + 7*86400 ))
 say "armed (pid $$): $NEW waits for EP Room Desktop to be quit (up to 7 days)"
-while running; do [ "$(date +%s)" -ge "$end" ] && { say "gave up after 7 days, nothing changed"; exit 1; }; sleep 5; done
-sleep 2; running && exec "$0" "$@"
+while running; do [ "$(date +%s)" -ge "$end" ] && { say "gave up after 7 days, nothing changed"; exit 1; }; sleep "$POLL"; done
+# The last check before the move runs the slow lsof first and pgrep last, so an app opened while lsof ran is still seen.
+sleep "$SETTLE"; { held "$APP" || anycopy; } && exec "$0" "$@"
 mkdir "$LOCK" 2>/dev/null || { say "another install holds $LOCK, nothing changed"; exit 1; }
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT
 mkdir -p "$ROLLBACK"; BAK=""
@@ -132,7 +172,7 @@ if [ -d "$APP" ]; then BAK="$ROLLBACK/EP Room Desktop.app.bak-$(date +%Y%m%d-%H%
 if ditto "$NEW" "$APP" && codesign --verify --deep --strict "$APP" 2>>"$LOG"; then
   say "installed $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")\${BAK:+; old app kept at $BAK}"
   rm -rf "$(dirname "$NEW")"
-  ls -1d "$ROLLBACK"/"EP Room Desktop.app.bak-"20[0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9] 2>/dev/null | sort -r | tail -n +3 | while read -r old; do rm -rf "$old"; done
+  ls -1d "$ROLLBACK"/"EP Room Desktop.app.bak-"20[0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9] 2>/dev/null | sort -r | tail -n +3 | while read -r old; do pgrep -f "$old/Contents/" >/dev/null; [ $? -ne 1 ] || held "$old" || rm -rf "$old"; done
 else
   say "install failed, putting the old app back"
   # Only what this watcher put there is removed, and only when there is an old app to put back.
@@ -157,11 +197,16 @@ function stopWatcher(pidFile, watcher) {
   fs.rmSync(pidFile, { force: true });
 }
 
-/** Keeps the newest two app copies this tool left in _rollback. */
-function pruneRollback(rb) {
+/** Keeps the newest two app copies this tool left in _rollback, and any older one a process still uses. */
+function pruneRollback(rb, run = spawnSync) {
   let olds = [];
   try { olds = fs.readdirSync(rb).filter(n => /^EP Room Desktop\.app\.bak-\d{8}-\d{6}$/.test(n)).sort(); } catch { return; }
-  for (const n of olds.slice(0, -2)) fs.rmSync(path.join(rb, n), { recursive: true, force: true });
+  const gone = olds.slice(0, -2).map(n => path.join(rb, n));
+  const held = macHeld(gone, run);   // never delete a copy a running app uses (KAN-1957)
+  for (const p of gone) {
+    if (held.has(p) || pgrepAny(`${p}/Contents/`, run)) continue;
+    fs.rmSync(p, { recursive: true, force: true });
+  }
 }
 
 function macInstall(zip, version, { stage }) {
@@ -176,19 +221,18 @@ function macInstall(zip, version, { stage }) {
   execFileSync('codesign', ['--verify', '--deep', '--strict', fresh], { stdio: ['ignore', 'ignore', 'pipe'] });
   const v = plist(fresh, 'CFBundleShortVersionString');
   if (v !== version) throw new Error(`The downloaded app says ${v}, not ${version}.`);
-  if (stage || macRunning(app)) {
+  const watcher = path.join(updates, 'install-when-quit.sh');
+  const pidFile = path.join(updates, 'watcher.json');
+  stopWatcher(pidFile, watcher);   // before the busy check, so nothing runs between that check and the move
+  if (stage || macBusy(app)) {
     const log = path.join(updates, 'install.log');
-    const watcher = path.join(updates, 'install-when-quit.sh');
-    const pidFile = path.join(updates, 'watcher.json');
-    stopWatcher(pidFile, watcher);
     fs.writeFileSync(watcher, WATCHER, { mode: 0o755 });
-    const child = spawn('/bin/bash', [watcher, fresh, app, log, path.join(updates, 'swap.lock')], { detached: true, stdio: 'ignore' });
+    const child = spawn('/bin/bash', [watcher, fresh, app, log, path.join(updates, 'swap.lock')], { detached: true, stdio: 'ignore', cwd: '/' });
     fs.writeFileSync(pidFile, JSON.stringify({ pid: child.pid, stage: dir }));
     child.unref();
     console.log(`EP Room Desktop ${version} is staged; it installs the next time EP Room Desktop is quit (${had || 'nothing'} now). Log: ${log}`);
     return;
   }
-  stopWatcher(path.join(updates, 'watcher.json'), path.join(updates, 'install-when-quit.sh'));
   fs.mkdirSync(path.dirname(app), { recursive: true });
   let bak = '';
   if (fs.existsSync(app)) {
@@ -296,4 +340,4 @@ async function main(argv) {
 if (require.main === module) {
   main(process.argv.slice(2)).then(code => process.exit(code || 0), e => { console.error(`ep-room desktop: ${e && e.message ? e.message : e}`); process.exit(1); });
 }
-module.exports = { compareVersions, pickAsset, parseSums, main, WATCHER };
+module.exports = { compareVersions, pickAsset, parseSums, main, WATCHER, heldDirs, ANY_COPY, macHeld, macBusy, pruneRollback };
