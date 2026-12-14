@@ -20,6 +20,8 @@ ep-room desktop update            # --check to only look, --force to reinstall
 It downloads the newest release for this machine, checks its sha256 against `SHA256SUMS` in the release, and installs it.
 On a Mac it replaces `EP Room Desktop.app` in `~/Applications` (or `/Applications`), keeping the old one in
 `~/Applications/_rollback`; if the app is open it is never quit: the update installs the next time you quit it.
+Open means any copy of EP Room Desktop running (one opened from `_rollback` or by another user counts) or any process
+with a file open inside the app; if that cannot be checked, it waits.
 
 ## Signing
 
