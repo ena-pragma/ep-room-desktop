@@ -5,7 +5,10 @@
 # APPLE_API_KEY (the App Store Connect .p8 contents), APPLE_API_KEY_ID and APPLE_API_ISSUER notarize it. With CSC_LINK set the
 # Mac build is Developer ID signed, notarized and stapled, and installs its own updates; without it the build falls back to
 # ad-hoc (EP_ROOM_MAC_ADHOC=1), which only tells the user to run `ep-room desktop update`.
-# Windows is unsigned (named UNSIGNED-TEST), Linux needs none.
+# Windows (only the Windows build step gets these): WIN_SIGN_ENDPOINT, WIN_SIGN_ACCOUNT, WIN_SIGN_PROFILE, WIN_SIGN_PUBLISHER and
+# AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET sign the app and the installer with Azure Artifact Signing. With none of
+# them set the installer is unsigned and named UNSIGNED-TEST; with some but not all the build refuses (scripts/win-release.cjs).
+# Linux needs none.
 name: release
 
 on:
@@ -148,13 +151,51 @@ jobs:
             echo "no Rosetta on this runner: the x64 app's node-pty is checked by file only"
             test -x "$x64_helper"
           fi
-      - name: Build (Windows x64, unsigned)
+      - name: Build (Windows x64; Azure signed, or UNSIGNED-TEST without the settings)
+        if: matrix.target == 'win'
+        working-directory: src/electron
+        shell: bash
+        env:
+          WIN_SIGN_ENDPOINT: ${{ secrets.WIN_SIGN_ENDPOINT }}
+          WIN_SIGN_ACCOUNT: ${{ secrets.WIN_SIGN_ACCOUNT }}
+          WIN_SIGN_PROFILE: ${{ secrets.WIN_SIGN_PROFILE }}
+          WIN_SIGN_PUBLISHER: ${{ secrets.WIN_SIGN_PUBLISHER }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: npm run package:win
+      # Windows' own Authenticode check decides, not the file name: a build not named UNSIGNED-TEST must be Valid on the
+      # installer and on the app inside it, be signed by Ena Pragma Consulting, LLC, and carry the publisher name the
+      # installed app checks an update against (resources/app-update.yml).
+      - name: Check the Windows signature
+        if: matrix.target == 'win'
+        working-directory: src/electron
+        shell: pwsh
+        run: |
+          $installer = @(Get-ChildItem dist/win -Filter 'EP-Room-Desktop-Setup-*.exe')
+          if ($installer.Count -ne 1) { throw "Expected one installer in dist/win, found $($installer.Count)." }
+          $installer = $installer[0]
+          $sigs = @((Get-AuthenticodeSignature $installer.FullName), (Get-AuthenticodeSignature 'dist/win/win-unpacked/EP Room Desktop.exe'))
+          if ($installer.Name -match 'UNSIGNED-TEST') {
+            if ($sigs[0].Status -ne 'NotSigned') { throw "The installer is named UNSIGNED-TEST but its signature is $($sigs[0].Status)." }
+            Write-Output '::warning::The Windows signing settings are not set: this installer is UNSIGNED'
+            $signed = 0
+          } else {
+            foreach ($sig in $sigs) {
+              if ($sig.Status -ne 'Valid') { throw "$($sig.Path): signature is $($sig.Status)." }
+              if ($sig.SignerCertificate.Subject -notlike '*Ena Pragma Consulting, LLC*') { throw "$($sig.Path): signed by a different publisher." }
+            }
+            if (-not (Select-String -Path 'dist/win/win-unpacked/resources/app-update.yml' -SimpleMatch -Pattern 'Ena Pragma Consulting, LLC' -Quiet)) { throw 'The publisher name did not reach resources/app-update.yml.' }
+            Write-Output "$($installer.Name): Authenticode Valid, installer and app"
+            $signed = 1
+          }
+          New-Item -ItemType Directory -Force ../../out | Out-Null
+          "signed=$signed" | Set-Content -NoNewline ../../out/win-signing.txt
+      - name: Terminal self-test (Windows) and release files
         if: matrix.target == 'win'
         working-directory: src/electron
         shell: bash
         run: |
-          npm run package:win
-          mkdir -p ../../out
           cp dist/win/EP-Room-Desktop-Setup-*.exe dist/win/EP-Room-Desktop-Setup-*.exe.blockmap dist/win/latest.yml ../../out/
           node scripts/pty-selftest.mjs "dist/win/win-unpacked/EP Room Desktop.exe"
       - name: Build (Linux x64, AppImage + deb)
@@ -191,9 +232,11 @@ jobs:
         run: |
           v='${{ needs.source.outputs.version }}'
           for f in latest-mac.yml latest.yml latest-linux.yml; do grep -q "^version: $v$" "$f" || { echo "$f is not version $v"; exit 1; }; done
-          # mac-signing.txt is the Mac build's note to the release text, not a release file.
+          # mac-signing.txt and win-signing.txt are the builds' notes to the release text, not release files.
           if grep -qx 'signed=1' mac-signing.txt; then mac='Developer ID signed and notarized; updates install themselves.'; else mac='ad-hoc signed, not notarized.'; fi
-          echo "MAC_SIGNING=$mac" >> "$GITHUB_ENV"; rm -f mac-signing.txt
+          if grep -qx 'signed=1' win-signing.txt; then win='signed (Ena Pragma Consulting, LLC).'; else win='unsigned.'; fi
+          echo "MAC_SIGNING=$mac" >> "$GITHUB_ENV"; echo "WIN_SIGNING=$win" >> "$GITHUB_ENV"; rm -f win-signing.txt
+          rm -f mac-signing.txt
           sha256sum * > SHA256SUMS
           cat SHA256SUMS; { echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Publish desktop-v${{ needs.source.outputs.version }}
@@ -205,7 +248,7 @@ jobs:
           notes="EP Room Desktop $v, built from source ${c:0:7}.
 
           Install or update: \`npx -y github:ena-pragma/ep-room-desktop\` or \`ep-room desktop update\`.
-          macOS: $MAC_SIGNING Windows: unsigned. Checksums: SHA256SUMS."
+          macOS: $MAC_SIGNING Windows: $WIN_SIGNING Checksums: SHA256SUMS."
           gh release create "desktop-v$v" files/* -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "EP Room Desktop $v" --notes "$notes" --latest
       - name: Read the feed back
         run: |
