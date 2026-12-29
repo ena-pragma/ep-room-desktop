@@ -7,7 +7,7 @@
 # ad-hoc (EP_ROOM_MAC_ADHOC=1), which only tells the user to run `ep-room desktop update`.
 # Windows (only the Windows build step gets these): WIN_SIGN_ENDPOINT, WIN_SIGN_ACCOUNT, WIN_SIGN_PROFILE, WIN_SIGN_PUBLISHER and
 # AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET sign the app and the installer with Azure Artifact Signing. With none of
-# them set the installer is unsigned and named UNSIGNED-TEST; with some but not all the build refuses (scripts/win-release.cjs).
+# them set the installer is unsigned and named UNSIGNED-TEST, which only a dry run accepts; with some but not all the build refuses (scripts/win-release.cjs).
 # Linux needs none.
 name: release
 
@@ -171,6 +171,8 @@ jobs:
         if: matrix.target == 'win'
         working-directory: src/electron
         shell: pwsh
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           $installer = @(Get-ChildItem dist/win -Filter 'EP-Room-Desktop-Setup-*.exe')
           if ($installer.Count -ne 1) { throw "Expected one installer in dist/win, found $($installer.Count)." }
@@ -178,7 +180,9 @@ jobs:
           $sigs = @((Get-AuthenticodeSignature $installer.FullName), (Get-AuthenticodeSignature 'dist/win/win-unpacked/EP Room Desktop.exe'))
           if ($installer.Name -match 'UNSIGNED-TEST') {
             if ($sigs[0].Status -ne 'NotSigned') { throw "The installer is named UNSIGNED-TEST but its signature is $($sigs[0].Status)." }
-            Write-Output '::warning::The Windows signing settings are not set: this installer is UNSIGNED'
+            # A signed app refuses an unsigned update, so this release would cut off every PC that has one. A push has no dry_run: it is real.
+            if ($env:DRY_RUN -ne 'true') { throw 'The Windows signing settings are not set: this installer is UNSIGNED, and a release must be signed.' }
+            Write-Output '::warning::The Windows signing settings are not set: this installer is UNSIGNED (dry run, nothing is published)'
             $signed = 0
           } else {
             foreach ($sig in $sigs) {

@@ -27,7 +27,8 @@ with a file open inside the app; if that cannot be checked, it waits.
 
 - macOS builds (0.3.4 on) are signed with a Developer ID, notarized by Apple and stapled: Gatekeeper accepts them with no "Open Anyway" step.
 - Windows installers are signed by Ena Pragma Consulting, LLC (Azure Artifact Signing), and the release build checks the
-  signature. An installer with `UNSIGNED-TEST` in its name is not signed: SmartScreen warns about it.
+  signature. An installer with `UNSIGNED-TEST` in its name is not signed: SmartScreen warns about it. From 0.3.106 on a release without a valid signature stops instead of
+  being published, because an installed signed app refuses an unsigned update.
 - The app checks this feed at launch and every 6 hours. Windows and Linux (AppImage) update themselves and install on
   quit; so does a Mac on 0.3.4 or later. An older (ad-hoc) Mac build tells you to run `ep-room desktop update` once.
 
